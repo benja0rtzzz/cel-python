@@ -31,7 +31,9 @@ visitor method directly.
 """
 
 from unittest.mock import Mock, call, sentinel
+import importlib
 import os
+import sys
 
 import lark
 import pytest
@@ -192,9 +194,21 @@ def test_operator_in():
     assert operator_in(celtypes.IntType(42), eval_error) == eval_error
 
 
-@pytest.mark.skipif(
-    "re2" not in celpy.evaluation.function_matches.__globals__, reason="Not using RE2"
-)
+def _re2_installed() -> bool:
+    """True when ``google-re2`` can actually be imported.
+
+    ``function_matches`` imports ``re2`` lazily (it's absent on some
+    platforms, e.g. iOS), so it's no longer a name in
+    ``function_matches.__globals__`` we can inspect; probe directly instead.
+    """
+    try:
+        import re2  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _re2_installed(), reason="Not using RE2")
 def test_function_matches_re2():
     empty_string = celtypes.StringType("")
     # re-specific patterns which behave differently than re2
@@ -202,9 +216,7 @@ def test_function_matches_re2():
     assert isinstance(function_matches(empty_string, "^\\Z"), CELEvalError)
 
 
-@pytest.mark.skipif(
-    "re2" in celpy.evaluation.function_matches.__globals__, reason="Using RE2"
-)
+@pytest.mark.skipif(_re2_installed(), reason="Using RE2")
 def test_function_matches_re():
     empty_string = celtypes.StringType("")
     # re2-specific patterns which behave differently than standard re
@@ -215,6 +227,51 @@ def test_function_matches_re():
 def test_function_matches():
     empty_string = celtypes.StringType("")
     assert function_matches(empty_string, "^$")
+
+
+def _reimport_celpy_without_re2(monkeypatch: pytest.MonkeyPatch):
+    """Reimport ``celpy`` from scratch with ``re2`` unimportable.
+
+    Simulates the iOS environment (no ``google-re2`` wheel): stubs
+    ``sys.modules["re2"]`` to ``None`` -- the standard way to make an
+    ``import`` statement raise :exc:`ImportError` -- then drops every
+    already-imported ``celpy`` module so the next import truly re-executes
+    ``celpy``'s source rather than returning the cached module (which was
+    already imported, with real ``re2``, at the top of this test module).
+    """
+    monkeypatch.setitem(sys.modules, "re2", None)
+    for name in [n for n in sys.modules if n == "celpy" or n.startswith("celpy.")]:
+        monkeypatch.delitem(sys.modules, name)
+    return importlib.import_module("celpy")
+
+
+def test_import_celpy_without_re2(monkeypatch):
+    """``celpy`` must import cleanly even when ``google-re2`` is unavailable."""
+    fresh_celpy = _reimport_celpy_without_re2(monkeypatch)
+    assert fresh_celpy is not None
+    assert "re2" not in fresh_celpy.evaluation.function_matches.__globals__
+
+
+def test_non_matches_expression_evaluates_without_re2(monkeypatch):
+    """An expression that never calls ``matches()`` is unaffected by missing re2."""
+    fresh_celpy = _reimport_celpy_without_re2(monkeypatch)
+    env = fresh_celpy.Environment()
+    ast = env.compile("1 + 1 == 2")
+    prgm = env.program(ast)
+    assert prgm.evaluate({}) == fresh_celpy.celtypes.BoolType(True)
+
+
+def test_matches_expression_fails_clearly_without_re2(monkeypatch):
+    """A ``matches()`` expression raises a clear CEL error, not a raw ImportError."""
+    fresh_celpy = _reimport_celpy_without_re2(monkeypatch)
+    env = fresh_celpy.Environment()
+    ast = env.compile('"abc".matches("a.c")')
+    prgm = env.program(ast)
+    with pytest.raises(fresh_celpy.evaluation.CELEvalError) as exc_info:
+        prgm.evaluate({})
+    message = exc_info.value.args[0]
+    assert "re2" in message.lower()
+    assert "not available" in message.lower()
 
 
 def test_function_size():

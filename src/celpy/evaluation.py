@@ -80,7 +80,6 @@ from typing import (
 
 import lark
 import lark.visitors
-import re2
 
 import celpy.celtypes
 from celpy.celparser import tree_dump
@@ -407,7 +406,21 @@ def function_endsWith(
 
 
 def function_matches(text: str, pattern: str) -> Result:
-    """Implementation of the ``match()`` function using ``re2``"""
+    """Implementation of the ``match()`` function using ``re2``
+
+    The ``re2`` import is deferred to call time: ``google-re2`` has no build
+    for some platforms (e.g. iOS), and this keeps ``import celpy`` working
+    there. Where ``re2`` is unavailable, ``matches()`` itself becomes a CEL
+    evaluation error instead of a hard import failure.
+    """
+    try:
+        import re2
+    except ImportError as ex:
+        return CELEvalError(
+            "matches() requires google-re2 (RE2), which is not available on this platform",
+            ex.__class__,
+            ex.args,
+        )
     try:
         m = re2.search(pattern, text)
     except re2.error as ex:
